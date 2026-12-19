@@ -6,6 +6,10 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
+#include "procinfo.h"
+
+extern struct proc proc[NPROC];
+extern struct spinlock wait_lock;
 
 uint64
 sys_exit(void)
@@ -110,3 +114,68 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+
+uint64
+sys_ps_listinfo(void)
+{
+  uint64 plist;
+  int lim;
+  argaddr(0, &plist);
+  argint(1, &lim);
+
+  if (plist == 0 || lim < 0)
+    return -1;
+
+  struct proc *p;
+  struct proc *cur = myproc();
+  int count = 0;
+  int total = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&wait_lock);
+
+    // Read ppid as required by the spec: while holding the parent's lock
+    int ppid = 0;
+    if (p->parent) {
+      acquire(&p->parent->lock);
+      ppid = p->parent->pid;
+      release(&p->parent->lock);
+    }
+    release(&wait_lock); // wait_lock is no longer needed
+
+    // Now work with the process itself
+    acquire(&p->lock);
+
+    if (p->state == UNUSED || p->state == USED) {
+      release(&p->lock);
+      continue;
+    }
+
+    total++;
+
+    struct procinfo pi;
+    pi.pid = p->pid;
+    safestrcpy(pi.name, p->name, sizeof(pi.name));
+    pi.state = (int)p->state;
+    pi.ppid = ppid;
+
+    if (count < lim) {
+      if (copyout(cur->pagetable, cur->sz,
+                  plist + (uint64)count * sizeof(struct procinfo),
+                  (char *)&pi, sizeof(pi)) < 0) {
+        release(&p->lock);
+        return -1; // Copy failed
+      }
+      count++;
+    }
+
+    release(&p->lock);
+  }
+
+  if (total > lim)
+    return total; // Report the overflow, but do not corrupt the buffer
+  return count;
+}
+
+
